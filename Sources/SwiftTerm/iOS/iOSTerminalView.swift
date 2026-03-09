@@ -1458,6 +1458,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 self.send(data: returnByteSequence [0...])
             } else {
                 self.send(txt: textToInsert)
+                // A terminal echoes committed text back through stdout.
+                // Keeping committed characters in UITextInput storage allows the
+                // next IME composition to replace prior terminal input.
+                resetInputBuffer()
             }
         }
 
