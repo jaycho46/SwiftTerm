@@ -148,11 +148,14 @@ extension TerminalView: UITextInput {
         if let normalized = normalizedAutoPeriodReplacementText(text, oldText: oldText, rangeToReplace: r) {
             replacementText = normalized
         }
-        let backspaces = oldText.count
-        for _ in 0..<backspaces {
-            self.send ([0x7f])
+        let shouldDeferSync = usesDeferredKoreanTextInputSync
+        if !shouldDeferSync {
+            let backspaces = oldText.count
+            for _ in 0..<backspaces {
+                self.send ([0x7f])
+            }
+            self.send (txt: replacementText)
         }
-        self.send (txt: replacementText)
 
         let insertionIndex = r.startPosition.offset
         textInputStorage.replaceSubrange(r.fullRange(in: textInputStorage), with: replacementText)
@@ -170,6 +173,10 @@ extension TerminalView: UITextInput {
         }
 
         endTextInputEdit()
+
+        if shouldDeferSync {
+            scheduleDeferredKoreanTextInputSync("replace(_:withText:)")
+        }
     }
 
     /*
@@ -258,6 +265,9 @@ extension TerminalView: UITextInput {
     func resetInputBuffer (_ loc: String = #function)
     {
         uitiLog("resetInputBuffer() from \(loc) \(textInputStateDescription())")
+        deferredKoreanTextInputWorkItem?.cancel()
+        deferredKoreanTextInputWorkItem = nil
+        deferredKoreanTextInputSentStorage = ""
         beginTextInputEdit()
         pendingAutoPeriodDeleteWasSpace = false
         textInputStorage = ""

@@ -207,6 +207,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     // We use this as temporary storage for UITextInput, which we send to the terminal on demand
     var textInputStorage: String = ""
     var pendingAutoPeriodDeleteWasSpace: Bool = false
+    var deferredKoreanTextInputSentStorage: String = ""
+    var deferredKoreanTextInputWorkItem: DispatchWorkItem?
 
     // This tracks the marked text, part of the UITextInput protocol, which is used to flag temporary data entry, that might
     // be removed afterwards by the input system (input methods will insert approximiations, mark and change on demand)
@@ -520,6 +522,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             }
         }
     }
+
+    /// If this variable is set, this simulates the super/command key for software-input flows.
+    public var superModifier: Bool = false
 
     /// Returns a buffer-relative position, instead of a screen position.
     /// - Parameters:
@@ -1413,17 +1418,102 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         return " "
     }
 
+    var isKoreanTextInput: Bool {
+        guard let language = textInputMode?.primaryLanguage else { return false }
+        return language.hasPrefix("ko")
+    }
+
+    var hasDeferredKoreanTextInputSync: Bool {
+        deferredKoreanTextInputWorkItem != nil || !deferredKoreanTextInputSentStorage.isEmpty
+    }
+
+    var usesDeferredKoreanTextInputSync: Bool {
+        terminal.keyboardEnhancementFlags.isEmpty && (isKoreanTextInput || hasDeferredKoreanTextInputSync)
+    }
+
+    private func commonTextInputPrefixLength(_ lhs: String, _ rhs: String) -> Int {
+        var lhsIndex = lhs.startIndex
+        var rhsIndex = rhs.startIndex
+        var count = 0
+
+        while lhsIndex < lhs.endIndex && rhsIndex < rhs.endIndex && lhs[lhsIndex] == rhs[rhsIndex] {
+            lhs.formIndex(after: &lhsIndex)
+            rhs.formIndex(after: &rhsIndex)
+            count += 1
+        }
+
+        return count
+    }
+
+    func scheduleDeferredKoreanTextInputSync(_ loc: String = #function) {
+        guard usesDeferredKoreanTextInputSync else { return }
+
+        deferredKoreanTextInputWorkItem?.cancel()
+        uitiLog("scheduleDeferredKoreanTextInputSync() from \(loc) pending:\(textInputStorage.debugDescription) sent:\(deferredKoreanTextInputSentStorage.debugDescription)")
+
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.flushDeferredKoreanTextInputSync("scheduled from \(loc)")
+        }
+        deferredKoreanTextInputWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: workItem)
+    }
+
+    func flushDeferredKoreanTextInputSync(_ loc: String = #function) {
+        deferredKoreanTextInputWorkItem?.cancel()
+        deferredKoreanTextInputWorkItem = nil
+
+        guard terminal.keyboardEnhancementFlags.isEmpty else {
+            deferredKoreanTextInputSentStorage = ""
+            return
+        }
+
+        let previousText = deferredKoreanTextInputSentStorage
+        let currentText = textInputStorage
+        guard previousText != currentText else {
+            uitiLog("flushDeferredKoreanTextInputSync() from \(loc) no-op current:\(currentText.debugDescription)")
+            return
+        }
+
+        let commonPrefixLength = commonTextInputPrefixLength(previousText, currentText)
+        let removedSuffix = String(previousText.dropFirst(commonPrefixLength))
+        let insertedSuffix = String(currentText.dropFirst(commonPrefixLength))
+
+        uitiLog("flushDeferredKoreanTextInputSync() from \(loc) previous:\(previousText.debugDescription) current:\(currentText.debugDescription) removed:\(removedSuffix.debugDescription) inserted:\(insertedSuffix.debugDescription)")
+
+        for _ in removedSuffix {
+            sendBackspaceKey()
+        }
+        if !insertedSuffix.isEmpty {
+            send(txt: insertedSuffix)
+        }
+
+        deferredKoreanTextInputSentStorage = currentText
+        queuePendingDisplay()
+    }
+
+    private func shouldDeferKoreanTextInputSync(applyModifiers: Bool, text: String) -> Bool {
+        guard usesDeferredKoreanTextInputSync else { return false }
+        guard _markedTextRange == nil else { return false }
+        guard text != "\n" else { return false }
+        guard !(applyModifiers && (terminalAccessory?.controlModifier ?? controlModifier ?? false)) else { return false }
+        guard !(applyModifiers && metaModifier) else { return false }
+        return true
+    }
+
+    private func collapseCommittedTextInputBuffer(_ loc: String = #function) {
+        guard !usesDeferredKoreanTextInputSync else {
+            uitiLog("collapseCommittedTextInputBuffer() from \(loc) deferred current:\(textInputStorage.debugDescription) sent:\(deferredKoreanTextInputSentStorage.debugDescription)")
+            return
+        }
+
+        resetInputBuffer(loc)
+    }
+
     private func commitTextInput(_ text: String, applyModifiers: Bool) {
         let hadPendingAutoPeriodDelete = pendingAutoPeriodDeleteWasSpace
         if !isAutoPeriodReplacement(text) {
             pendingAutoPeriodDeleteWasSpace = false
         }
-
-        if tryComposeKoreanFinal(text) {
-            return
-        }
-
-        beginTextInputEdit()
 
         let rangeToReplace = _markedTextRange ?? _selectedTextRange
         var textToInsert = text
@@ -1433,6 +1523,22 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         if textToInsert != text {
             uitiLog("commitTextInput normalized:\(text.debugDescription) -> \(textToInsert.debugDescription)")
         }
+
+        if terminal.keyboardEnhancementFlags.isEmpty && textToInsert == "\n" && hasDeferredKoreanTextInputSync {
+            flushDeferredKoreanTextInputSync("commitTextInput(_:applyModifiers:) before newline")
+            resetInputBuffer("commitTextInput(_:applyModifiers:) newline")
+            self.send(data: returnByteSequence [0...])
+            queuePendingDisplay()
+            return
+        }
+
+        if tryComposeKoreanFinal(textToInsert) {
+            return
+        }
+
+        let shouldDeferSync = shouldDeferKoreanTextInputSync(applyModifiers: applyModifiers, text: textToInsert)
+
+        beginTextInputEdit()
 
         let rangeStartIndex = rangeToReplace.startPosition.offset
         textInputStorage.replaceSubrange(rangeToReplace.fullRange(in: textInputStorage), with: textToInsert)
@@ -1444,24 +1550,25 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         if !terminal.keyboardEnhancementFlags.isEmpty {
             sendKittyTextInput(textToInsert, applyModifiers: applyModifiers)
+        } else if shouldDeferSync {
+            scheduleDeferredKoreanTextInputSync("commitTextInput(_:applyModifiers:)")
         } else if applyModifiers && (terminalAccessory?.controlModifier ?? controlModifier ?? false) {
             self.send(applyControlToEventCharacters(textToInsert))
             terminalAccessory?.controlModifier = false
             controlModifier = false
+            collapseCommittedTextInputBuffer()
         } else if applyModifiers && metaModifier {
             self.send([0x1b])
-            self.send(txt: text)
+            self.send(txt: textToInsert)
             metaModifier = false
+            collapseCommittedTextInputBuffer()
         } else {
             if textToInsert == "\n" {
                 resetInputBuffer()
                 self.send(data: returnByteSequence [0...])
             } else {
                 self.send(txt: textToInsert)
-                // A terminal echoes committed text back through stdout.
-                // Keeping committed characters in UITextInput storage allows the
-                // next IME composition to replace prior terminal input.
-                resetInputBuffer()
+                collapseCommittedTextInputBuffer()
             }
         }
 
@@ -1793,12 +1900,16 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let flags = terminal.keyboardEnhancementFlags
         let controlActive = applyModifiers && (terminalAccessory?.controlModifier ?? controlModifier ?? false)
         let metaActive = applyModifiers && metaModifier
+        let superActive = applyModifiers && superModifier
         if controlActive {
             terminalAccessory?.controlModifier = false
             controlModifier = false
         }
         if metaActive {
             metaModifier = false
+        }
+        if superActive {
+            superModifier = false
         }
         let pendingEvent = pendingKittyKeyEvent
         pendingKittyKeyEvent = nil
@@ -1809,6 +1920,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 var modifiers: KittyKeyboardModifiers = []
                 if controlActive { modifiers.insert(.ctrl) }
                 if metaActive { modifiers.insert(.alt) }
+                if superActive { modifiers.insert(.super) }
                 _ = sendKittyEvent(KittyKeyEvent(key: .functional(.enter),
                                                  modifiers: modifiers,
                                                  eventType: .press,
@@ -1826,6 +1938,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             let baseScalar = String(scalar).lowercased().unicodeScalars.first ?? scalar
             var modifiers: KittyKeyboardModifiers = [.ctrl]
             if metaActive { modifiers.insert(.alt) }
+            if superActive { modifiers.insert(.super) }
             let event = KittyKeyEvent(key: .unicode(baseScalar.value),
                                       modifiers: modifiers,
                                       eventType: .press,
@@ -1834,6 +1947,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                                       baseLayoutKey: nil,
                                       composing: kittyIsComposing)
             _ = sendKittyEvent(event)
+            resetInputBuffer()
             return
         }
 
@@ -1841,12 +1955,20 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         if text.unicodeScalars.count == 1,
            let pendingEvent,
            let kittyEvent = kittyTextEvent(from: pendingEvent.key, eventType: pendingEvent.eventType, text: text) {
-            event = kittyEvent
+            if superActive {
+                var updated = kittyEvent
+                updated.modifiers.insert(.super)
+                event = updated
+            } else {
+                event = kittyEvent
+            }
         } else {
-            let modifiers: KittyKeyboardModifiers = metaActive ? [.alt] : []
+            var modifiers: KittyKeyboardModifiers = metaActive ? [.alt] : []
+            if superActive { modifiers.insert(.super) }
             event = kittyTextEventFromText(text, modifiers: modifiers, eventType: .press)
         }
         _ = sendKittyEvent(event)
+        resetInputBuffer()
     }
 
     private func sendBackspaceKey() {
@@ -1863,16 +1985,18 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                                          composing: kittyIsComposing))
     }
 
-    // this is necessary because something in the iOS IME seems to prevent
-    // the sequence  "ㅇ", "ㅜ", "ㅇ" from becoming "웅", and instead
-    // it becomes "우" followed by "ㅇ"
+    // Keep this escape hatch intentionally narrow. The iOS Korean IME sometimes
+    // emits "우" followed by a standalone "ㅇ" instead of producing "웅", but
+    // eagerly composing normal finals here breaks flows like "하" + "ㅅ" -> "세".
     private func tryComposeKoreanFinal(_ text: String) -> Bool {
+        guard !usesDeferredKoreanTextInputSync else { return false }
         guard let language = textInputMode?.primaryLanguage, language.hasPrefix("ko") else { return false }
         guard _markedTextRange == nil else { return false }
-        guard _selectedTextRange.isEmpty, _selectedTextRange.endPosition.offset == textInputStorage.count else { return false }
         guard text.count == 1, let jamo = text.first else { return false }
         guard let finalIndex = koreanFinalIndex[jamo] else { return false }
+        guard _selectedTextRange.isEmpty, _selectedTextRange.endPosition.offset == textInputStorage.count else { return false }
         guard let lastChar = textInputStorage.last else { return false }
+        guard lastChar == "우", jamo == "ㅇ" else { return false }
         guard let composed = composeHangulSyllable(base: lastChar, finalIndex: finalIndex) else { return false }
 
         uitiLog("koreanComposeFinal base:\(lastChar) jamo:\(jamo) -> \(composed)")
@@ -1885,8 +2009,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         _selectedTextRange = TextRange(from: TextPosition(offset: newOffset), to: TextPosition(offset: newOffset))
         endTextInputEdit()
 
-        sendBackspaceKey()
-        send(txt: String(composed))
+        if terminal.keyboardEnhancementFlags.isEmpty {
+            sendBackspaceKey()
+            send(txt: String(composed))
+            collapseCommittedTextInputBuffer()
+        } else {
+            sendKittyTextInput(String(composed), applyModifiers: false)
+        }
         queuePendingDisplay()
         return true
     }
@@ -1937,6 +2066,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         uitiLog("deleteBackward() \(textInputStateDescription())")
 
         // after backward deletion, marked range is always cleared, and length of selected range is always zero
+        let shouldDeferSync = usesDeferredKoreanTextInputSync
         let rangeToDelete = _markedTextRange ?? _selectedTextRange
         var rangeStartPosition = rangeToDelete.startPosition
         var rangeStartIndex = rangeStartPosition.offset
@@ -1963,7 +2093,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             textInputStorage.remove(at: deleteIndex)
             rangeStartPosition = TextPosition(offset: rangeStartIndex)
 
-            self.sendBackspaceKey()
+            if !shouldDeferSync {
+                self.sendBackspaceKey()
+            }
         } else {
             pendingAutoPeriodDeleteWasSpace = false
             beginTextInputEdit()
@@ -1971,8 +2103,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             // pressing the backspace, it will delete chunks of text at a time.
             let oldText = textInputStorage[rangeToDelete.fullRange(in: textInputStorage)]
             let backspaces = oldText.count
-            for _ in 0..<backspaces {
-                self.sendBackspaceKey()
+            if !shouldDeferSync {
+                for _ in 0..<backspaces {
+                    self.sendBackspaceKey()
+                }
             }
 
             textInputStorage.removeSubrange(rangeToDelete.fullRange(in: textInputStorage))
@@ -1982,6 +2116,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         _selectedTextRange = TextRange(from: rangeStartPosition, to: rangeStartPosition)
 
         endTextInputEdit()
+
+        if shouldDeferSync {
+            scheduleDeferredKoreanTextInputSync("deleteBackward()")
+        }
     }
 
     enum SendData {
@@ -1991,6 +2129,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     
     func sendData (data: SendData?)
     {
+        if hasDeferredKoreanTextInputSync {
+            flushDeferredKoreanTextInputSync("sendData(data:)")
+        }
         switch data {
         case .bytes(let b):
             self.send (b)
@@ -2011,6 +2152,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     
     open override func resignFirstResponder() -> Bool {
+        if hasDeferredKoreanTextInputSync {
+            flushDeferredKoreanTextInputSync("resignFirstResponder")
+        }
         let code = super.resignFirstResponder()
         
         if code {
