@@ -104,6 +104,12 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
 
     var selection: SelectionService!
     private var scroller: NSScroller!
+
+    // IME marked text state
+    private var _markedText: String = ""
+    private var _markedRange: NSRange = NSRange.empty
+    private var _selectedRangeInMarkedText: NSRange = NSRange(location: 0, length: 0)
+    private var markedTextLabel: NSTextField?
     
     // Attribute dictionary, maps a console attribute (color, flags) to the corresponding dictionary
     // of attributes for an NSAttributedString
@@ -921,6 +927,27 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     }
     
     public override func doCommand(by selector: Selector) {
+        // While IME is composing (marked text exists), let the input method
+        // handle deleteBackward and insertNewline instead of sending them
+        // directly to the terminal. This allows backspace to decompose
+        // Korean syllables (e.g. "한" → "하" → "ㅎ") and Enter to commit.
+        if hasMarkedText() {
+            if selector == #selector(deleteBackward(_:)) {
+                // Let the input method handle the backspace for marked text
+                return
+            }
+            if selector == #selector(insertNewline(_:)) {
+                // Commit the marked text and send to terminal
+                let text = _markedText
+                unmarkText()
+                if !text.isEmpty {
+                    send(txt: text)
+                }
+                send(EscapeSequences.cmdRet)
+                return
+            }
+        }
+
         if !terminal.keyboardEnhancementFlags.isEmpty {
             switch selector {
             case #selector(insertNewline(_:)):
@@ -1028,6 +1055,12 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     }
     
     func insertText(_ string: Any, replacementRange: NSRange, isPaste: Bool) {
+        // Clear marked text state when text is committed
+        _markedText = ""
+        _markedRange = NSRange.empty
+        _selectedRangeInMarkedText = NSRange(location: 0, length: 0)
+        hideMarkedTextLabel()
+
         if let str = string as? NSString {
             if !terminal.keyboardEnhancementFlags.isEmpty {
                 if isPaste, terminal.bracketedPasteMode {
@@ -1067,6 +1100,56 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     // NSTextInputClient protocol implementation
     open func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         kittyIsComposing = true
+
+        let text: String
+        if let str = string as? NSAttributedString {
+            text = str.string
+        } else if let str = string as? String {
+            text = str
+        } else {
+            text = ""
+        }
+
+        _markedText = text
+        _selectedRangeInMarkedText = selectedRange
+
+        if text.isEmpty {
+            _markedRange = NSRange.empty
+            hideMarkedTextLabel()
+        } else {
+            _markedRange = NSRange(location: 0, length: text.utf16.count)
+            showMarkedTextLabel(text)
+        }
+    }
+
+    private func showMarkedTextLabel(_ text: String) {
+        if markedTextLabel == nil {
+            let label = NSTextField(labelWithString: "")
+            label.isBezeled = false
+            label.drawsBackground = true
+            label.backgroundColor = NSColor.windowBackgroundColor
+            label.textColor = NSColor.textColor
+            label.isEditable = false
+            label.isSelectable = false
+            label.font = fontSet.normal
+            addSubview(label)
+            markedTextLabel = label
+        }
+
+        guard let label = markedTextLabel else { return }
+        label.stringValue = text
+        label.sizeToFit()
+
+        // Position the label near the caret
+        if let caret = caretView {
+            let origin = CGPoint(x: caret.frame.maxX, y: caret.frame.origin.y)
+            label.frame.origin = origin
+        }
+        label.isHidden = false
+    }
+
+    private func hideMarkedTextLabel() {
+        markedTextLabel?.isHidden = true
     }
 
     private func kittyEncoder() -> KittyKeyboardEncoder {
@@ -1440,6 +1523,10 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     // NSTextInputClient protocol implementation
     open func unmarkText() {
         kittyIsComposing = false
+        _markedText = ""
+        _markedRange = NSRange.empty
+        _selectedRangeInMarkedText = NSRange(location: 0, length: 0)
+        hideMarkedTextLabel()
     }
     
     // NSTextInputClient protocol implementation
@@ -1464,29 +1551,22 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     
     // NSTextInputClient protocol implementation
     open func markedRange() -> NSRange {
-        print ("markedRange: This should return the actual range from the selection")
-        
-        // This means "no marked" - when we fix, we should address
-        return NSRange.empty
+        return _markedRange
     }
-    
+
     // NSTextInputClient protocol implementation
     open func hasMarkedText() -> Bool {
-        // print ("hasMarkedText: This should return the actual range from the selection")
-        // TODO
-        return false
+        return _markedText.count > 0
     }
     
     // NSTextInputClient protocol implementation
     open func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        print ("Attribuetd string")
         return nil
     }
-    
+
     // NSTextInputClient Protocol implementation
     open func validAttributesForMarkedText() -> [NSAttributedString.Key] {
-        // TODO print ("validAttributesForMarkedText: This should return the actual range from the selection")
-        return []
+        return [.underlineStyle, .markedClauseSegment]
     }
     
     // NSTextInputClient protocol implementation
